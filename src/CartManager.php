@@ -139,11 +139,21 @@ final readonly class CartManager
 
     public function calculate(Cart $cart): CartPipelineContext
     {
-        $context = $this->pipelineRunner->run($cart);
+        return DB::transaction(function () use ($cart): CartPipelineContext {
+            $cart->setRawAttributes(
+                $cart->newQueryWithoutScopes()->lockForUpdate()->findOrFail($cart->getKey())->getAttributes(),
+                true,
+            );
+            $cart->unsetRelations();
 
-        $cart->updateQuietly(['calculated_at' => now()]);
+            $this->sharePromotionDiscountLocks($cart);
 
-        return $context;
+            $context = $this->pipelineRunner->run($cart);
+
+            $cart->updateQuietly(['calculated_at' => now()]);
+
+            return $context;
+        }, 3);
     }
 
     public function totals(Cart $cart): CartPipelineContext
@@ -154,7 +164,7 @@ final readonly class CartManager
             return $this->calculate($cart);
         }
 
-        $cart->loadMissing(['lines.adjustments', 'lines.taxLines', 'addresses.country']);
+        $cart->loadMissing(['lines.adjustments', 'lines.taxLines', 'addresses.country', 'shippingTaxLines']);
 
         $context = new CartPipelineContext($cart);
 
@@ -167,6 +177,7 @@ final readonly class CartManager
             $context->taxTotal += (int) $line->taxLines->sum('amount');
         }
 
+        $context->taxTotal += (int) $cart->shippingTaxLines->sum('amount');
         $context->taxInclusive = $cart->heldTaxInclusive() ?? $this->resolveTaxInclusive($cart);
         $context->shippingTotal = $cart->shipping_amount ?? 0;
 
@@ -205,18 +216,19 @@ final readonly class CartManager
      * `{carrier_code}:{service_code}` quoted by the shipping options endpoint
      * and the amount is the server-resolved price.
      */
-    public function setShippingMethod(Cart $cart, string $optionId, int $amount): void
+    public function setShippingMethod(Cart $cart, string $optionId, int $amount, ?string $serviceName = null): void
     {
         $this->guardCompleted($cart);
 
         $this->changeTotal(
             $cart,
-            function () use ($cart, $optionId, $amount): void {
+            function () use ($cart, $optionId, $amount, $serviceName): void {
                 $this->invalidateTotals($cart);
 
                 $cart->update([
                     'shipping_option_id' => $optionId,
                     'shipping_amount' => $amount,
+                    'shipping_service_name' => $serviceName ?? ($cart->shipping_option_id === $optionId ? $cart->shipping_service_name : null),
                 ]);
             },
             fn (): bool => $cart->shipping_option_id !== $optionId || (int) $cart->shipping_amount !== $amount,
@@ -235,6 +247,7 @@ final readonly class CartManager
                 $cart->update([
                     'shipping_option_id' => null,
                     'shipping_amount' => null,
+                    'shipping_service_name' => null,
                 ]);
             },
             fn (): bool => $cart->shipping_option_id !== null,
@@ -436,6 +449,7 @@ final readonly class CartManager
                     'channel_id' => $channelId,
                     'shipping_option_id' => null,
                     'shipping_amount' => null,
+                    'shipping_service_name' => null,
                     'payment_method_id' => null,
                 ]);
 
@@ -604,15 +618,19 @@ final readonly class CartManager
         $this->changeTotal(
             $cart,
             function () use ($cart, $codes): void {
-                if ($codes()->delete() === 0) {
-                    return;
-                }
+                DB::transaction(function () use ($cart, $codes): void {
+                    $cart->newQueryWithoutScopes()->whereKey($cart->getKey())->lockForUpdate()->value('id');
 
-                $this->invalidateTotals($cart);
+                    if ($codes()->delete() === 0) {
+                        return;
+                    }
 
-                CartLineAdjustment::query()
-                    ->whereIn('cart_line_id', $cart->lines()->select('id'))
-                    ->delete();
+                    $this->invalidateTotals($cart);
+
+                    CartLineAdjustment::query()
+                        ->whereKey(CartLineAdjustment::query()->whereIn('cart_line_id', $cart->lines()->select('id'))->pluck('id'))
+                        ->delete();
+                });
             },
             fn (): bool => $codes()->exists(),
         );
@@ -674,6 +692,19 @@ final readonly class CartManager
             ->contains(fn (Collection $promotions): bool => ! $promotions->first()->discount->campaign->canAbsorb((int) $promotions->sum('computed_amount')));
     }
 
+    private function sharePromotionDiscountLocks(Cart $cart): void
+    {
+        if (! in_array($cart->getConnection()->getDriverName(), ['mysql', 'mariadb'], true)) {
+            return;
+        }
+
+        Discount::query()
+            ->whereIn('id', CartPromotion::query()->where('cart_id', $cart->getKey())->select('discount_id'))
+            ->orderBy('id')
+            ->sharedLock()
+            ->pluck('id');
+    }
+
     /**
      * @param  array{quantity?: int, metadata?: array<string, mixed>|null}  $data
      *
@@ -732,6 +763,7 @@ final readonly class CartManager
                 'currency_code' => $currencyCode,
                 'shipping_option_id' => null,
                 'shipping_amount' => null,
+                'shipping_service_name' => null,
             ]);
         });
     }
@@ -810,7 +842,7 @@ final readonly class CartManager
             }
 
             if ($source->lines->isNotEmpty()) {
-                $target->update(['shipping_option_id' => null, 'shipping_amount' => null]);
+                $target->update(['shipping_option_id' => null, 'shipping_amount' => null, 'shipping_service_name' => null]);
             }
 
             $source->delete();
@@ -1191,7 +1223,7 @@ final readonly class CartManager
 
     private function syncCheckoutState(Cart $cart): void
     {
-        $columns = ['payment_session', 'payment_reference', 'completed_at', 'payment_method_id', 'shipping_option_id', 'shipping_amount', 'zone_id', 'channel_id', 'currency_code', 'customer_id'];
+        $columns = ['payment_session', 'payment_reference', 'completed_at', 'payment_method_id', 'shipping_option_id', 'shipping_amount', 'shipping_service_name', 'zone_id', 'channel_id', 'currency_code', 'customer_id'];
 
         $current = $cart->newQuery()->whereKey($cart->getKey())->first([$cart->getKeyName(), ...$columns]);
 
