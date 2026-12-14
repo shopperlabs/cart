@@ -106,8 +106,10 @@ final readonly class CreateOrderFromCartAction
             $order = resolve(Order::class)::query()->create([
                 'price_amount' => $context->total,
                 'tax_amount' => $context->taxTotal,
+                'tax_inclusive' => $context->taxInclusive,
                 'shipping_amount' => $cart->shipping_amount,
                 'currency_code' => $cart->currency_code,
+                'locale' => $cart->payment_session['locale'] ?? app()->getLocale(),
                 'email' => $cart->email,
                 'customer_id' => $cart->customer_id,
                 'channel_id' => $cart->channel_id,
@@ -316,6 +318,12 @@ final readonly class CreateOrderFromCartAction
         $campaignTotals = [];
         $campaigns = [];
 
+        Discount::query()
+            ->whereKey(collect($discounts)->filter()->pluck('id')->all())
+            ->orderBy('id')
+            ->lock($this->takesForeignKeySharedLocks() ? true : 'for no key update')
+            ->pluck('id');
+
         foreach ($applied as $promotion) {
             $discount = $discounts[$promotion->id];
             $campaignId = $promotion->type !== null ? $promotion->campaign_id : $discount?->campaign_id;
@@ -350,6 +358,7 @@ final readonly class CreateOrderFromCartAction
 
                 $alreadyRedeemed = $value !== null && OrderPromotion::query()
                     ->where('discount_id', $discount->id)
+                    ->whereNull('released_at')
                     ->whereHas('order', fn (Builder $query) => $query->where($column, $value))
                     ->exists();
 
